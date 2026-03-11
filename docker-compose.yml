@@ -1,0 +1,30 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: cloudlet
+      POSTGRES_PASSWORD: cloudlet
+      POSTGRES_DB: cloudlet
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cloudlet -d cloudlet"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - cloudlet-postgres:/var/lib/postgresql/data
+
+  api:
+    build: .
+    environment:
+      CLOUDLET_ADDR: ":8080"
+      DATABASE_URL: "postgres://cloudlet:cloudlet@postgres:5432/cloudlet?sslmode=disable"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  cloudlet-postgres:
