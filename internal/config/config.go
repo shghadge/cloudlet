@@ -2,6 +2,7 @@ package config
 
 import "os"
 
+// Config holds the settings the API needs at startup.
 type Config struct {
 	Addr        string
 	DatabaseURL string
@@ -15,6 +16,7 @@ func Load() Config {
 	}
 }
 
+// env returns the value of an environment variable or a fallback if not set.
 func env(key, fallback string) string {
 	value := os.Getenv(key)
 	if value == "" {

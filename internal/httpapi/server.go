@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+
+	"github.com/shghadge/cloudlet/internal/instances"
 )
 
 // Keep readiness behind a tiny interface so handler tests do not need Postgres.
@@ -11,13 +13,23 @@ type databasePinger interface {
 	Ping(context.Context) error
 }
 
-type Server struct {
-	db databasePinger
+// instanceStore is the API's view of instance persistence.
+type instanceStore interface {
+	Create(context.Context, instances.CreateInput) (instances.Instance, error)
+	List(context.Context) ([]instances.Instance, error)
+	Delete(context.Context, string) (instances.Instance, error)
+	Resize(context.Context, string, instances.ResizeInput) (instances.Instance, error)
 }
 
-// NewServer wires HTTP handlers to the database dependency.
-func NewServer(db databasePinger) *Server {
-	return &Server{db: db}
+// Server owns the HTTP routes and their dependencies.
+type Server struct {
+	db        databasePinger
+	instances instanceStore
+}
+
+// NewServer wires HTTP handlers to storage dependencies.
+func NewServer(db databasePinger, instances instanceStore) *Server {
+	return &Server{db: db, instances: instances}
 }
 
 // Handler returns the routing tree for the Cloudlet API.
@@ -25,6 +37,10 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("GET /readyz", s.readyz)
+	mux.HandleFunc("POST /instances", s.createInstance)
+	mux.HandleFunc("GET /instances", s.listInstances)
+	mux.HandleFunc("DELETE /instances/{id}", s.deleteInstance)
+	mux.HandleFunc("PATCH /instances/{id}/resize", s.resizeInstance)
 	return mux
 }
 
@@ -44,7 +60,7 @@ func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
 }
 
 // writeJSON keeps the small foundation handlers consistent.
-func writeJSON(w http.ResponseWriter, status int, body map[string]string) {
+func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)

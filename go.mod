@@ -1,4 +1,4 @@
-module github.com/shubham/cloudlet
+module github.com/shghadge/cloudlet
 
 go 1.25
 

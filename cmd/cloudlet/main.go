@@ -13,8 +13,10 @@ import (
 	"github.com/shubham/cloudlet/internal/config"
 	"github.com/shubham/cloudlet/internal/database"
 	"github.com/shubham/cloudlet/internal/httpapi"
+	"github.com/shubham/cloudlet/internal/instances"
 )
 
+// main starts the API after database connectivity and schema setup succeed.
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -34,7 +36,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	api := httpapi.NewServer(db)
+	instanceRepository := instances.NewRepository(db)
+	api := httpapi.NewServer(db, instanceRepository)
 	server := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           api.Handler(),
