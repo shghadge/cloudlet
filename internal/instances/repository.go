@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shghadge/cloudlet/internal/jobs"
 )
 
 var ErrNotFound = errors.New("instance not found")
@@ -30,6 +31,12 @@ func (r *Repository) Create(ctx context.Context, input CreateInput) (Instance, e
 		return Instance{}, err
 	}
 
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return Instance{}, err
+	}
+	defer tx.Rollback(ctx)
+
 	instance := Instance{
 		ID:       newID(),
 		Name:     input.Name,
@@ -39,13 +46,19 @@ func (r *Repository) Create(ctx context.Context, input CreateInput) (Instance, e
 		Image:    input.Image,
 	}
 
-	row := r.db.QueryRow(ctx, `
+	row := tx.QueryRow(ctx, `
 		INSERT INTO instances (id, name, status, cpu, memory_mb, image)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING id, name, status, cpu, memory_mb, image, version, created_at, updated_at, deleted_at
 	`, instance.ID, instance.Name, instance.Status, instance.CPU, instance.MemoryMB, instance.Image)
 
 	if err := scanInstance(row, &instance); err != nil {
+		return Instance{}, err
+	}
+	if err := jobs.EnqueueTx(ctx, tx, jobs.TypeProvisionInstance, instance.ID); err != nil {
+		return Instance{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return Instance{}, err
 	}
 	return instance, nil
@@ -75,9 +88,26 @@ func (r *Repository) List(ctx context.Context) ([]Instance, error) {
 	return instances, rows.Err()
 }
 
+// Get returns one instance by ID.
+func (r *Repository) Get(ctx context.Context, id string) (Instance, error) {
+	var instance Instance
+	row := r.db.QueryRow(ctx, `
+		SELECT id, name, status, cpu, memory_mb, image, version, created_at, updated_at, deleted_at
+		FROM instances
+		WHERE id = $1
+	`, id)
+	if err := scanInstance(row, &instance); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Instance{}, ErrNotFound
+		}
+		return Instance{}, err
+	}
+	return instance, nil
+}
+
 // Delete moves an instance into TERMINATING so a later worker can finish cleanup.
 func (r *Repository) Delete(ctx context.Context, id string) (Instance, error) {
-	return r.transition(ctx, id, StatusTerminating, nil)
+	return r.transition(ctx, id, StatusTerminating, nil, jobs.TypeTerminateInstance)
 }
 
 // Resize records the new shape and moves a RUNNING instance into RESIZING.
@@ -85,17 +115,50 @@ func (r *Repository) Resize(ctx context.Context, id string, input ResizeInput) (
 	if err := ValidateResizeInput(input); err != nil {
 		return Instance{}, err
 	}
-	return r.transition(ctx, id, StatusResizing, &input)
+	return r.transition(ctx, id, StatusResizing, &input, jobs.TypeResizeInstance)
 }
 
 // transition validates and writes one lifecycle change under a row lock.
-func (r *Repository) transition(ctx context.Context, id string, next Status, resize *ResizeInput) (Instance, error) {
+func (r *Repository) transition(ctx context.Context, id string, next Status, resize *ResizeInput, jobType jobs.Type) (Instance, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return Instance{}, err
 	}
 	defer tx.Rollback(ctx)
 
+	updated, err := r.transitionTx(ctx, tx, id, next, resize)
+	if err != nil {
+		return Instance{}, err
+	}
+	if err := jobs.EnqueueTx(ctx, tx, jobType, id); err != nil {
+		return Instance{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Instance{}, err
+	}
+	return updated, nil
+}
+
+// Advance moves an instance between states without enqueueing another job.
+func (r *Repository) Advance(ctx context.Context, id string, next Status) (Instance, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return Instance{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	updated, err := r.transitionTx(ctx, tx, id, next, nil)
+	if err != nil {
+		return Instance{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Instance{}, err
+	}
+	return updated, nil
+}
+
+// transitionTx validates and writes one lifecycle change under a row lock.
+func (r *Repository) transitionTx(ctx context.Context, tx pgx.Tx, id string, next Status, resize *ResizeInput) (Instance, error) {
 	var current Instance
 	row := tx.QueryRow(ctx, `
 		SELECT id, name, status, cpu, memory_mb, image, version, created_at, updated_at, deleted_at
@@ -128,14 +191,12 @@ func (r *Repository) transition(ctx context.Context, id string, next Status, res
 		    cpu = $3,
 		    memory_mb = $4,
 		    version = version + 1,
-		    updated_at = now()
+		    updated_at = now(),
+		    deleted_at = CASE WHEN $2 = $5 THEN now() ELSE deleted_at END
 		WHERE id = $1
 		RETURNING id, name, status, cpu, memory_mb, image, version, created_at, updated_at, deleted_at
-	`, id, next, cpu, memoryMB)
+	`, id, next, cpu, memoryMB, StatusDeleted)
 	if err := scanInstance(row, &updated); err != nil {
-		return Instance{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return Instance{}, err
 	}
 	return updated, nil

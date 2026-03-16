@@ -10,10 +10,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/shubham/cloudlet/internal/config"
-	"github.com/shubham/cloudlet/internal/database"
-	"github.com/shubham/cloudlet/internal/httpapi"
-	"github.com/shubham/cloudlet/internal/instances"
+	"github.com/shghadge/cloudlet/internal/config"
+	"github.com/shghadge/cloudlet/internal/database"
+	"github.com/shghadge/cloudlet/internal/httpapi"
+	"github.com/shghadge/cloudlet/internal/instances"
+	"github.com/shghadge/cloudlet/internal/jobs"
+	"github.com/shghadge/cloudlet/internal/worker"
 )
 
 // main starts the API after database connectivity and schema setup succeed.
@@ -37,6 +39,9 @@ func main() {
 	}
 
 	instanceRepository := instances.NewRepository(db)
+	jobRepository := jobs.NewRepository(db)
+	lifecycleWorker := worker.New(jobRepository, instanceRepository, logger)
+	go lifecycleWorker.Run(ctx)
 	api := httpapi.NewServer(db, instanceRepository)
 	server := &http.Server{
 		Addr:              cfg.Addr,
