@@ -15,10 +15,10 @@ type databasePinger interface {
 
 // instanceStore is the API's view of instance persistence.
 type instanceStore interface {
-	Create(context.Context, instances.CreateInput) (instances.Instance, error)
+	CreateIdempotent(context.Context, string, string, instances.CreateInput) (instances.IdempotentCreateResult, error)
 	List(context.Context) ([]instances.Instance, error)
-	Delete(context.Context, string) (instances.Instance, error)
-	Resize(context.Context, string, instances.ResizeInput) (instances.Instance, error)
+	Delete(context.Context, string, *int) (instances.Instance, error)
+	Resize(context.Context, string, instances.ResizeInput, *int) (instances.Instance, error)
 }
 
 // Server owns the HTTP routes and their dependencies.

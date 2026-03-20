@@ -28,10 +28,10 @@ type fakeInstanceStore struct {
 	err   error
 }
 
-// Create records the create input as a pending instance.
-func (s *fakeInstanceStore) Create(_ context.Context, input instances.CreateInput) (instances.Instance, error) {
+// CreateIdempotent records the create input as a pending instance.
+func (s *fakeInstanceStore) CreateIdempotent(_ context.Context, _ string, _ string, input instances.CreateInput) (instances.IdempotentCreateResult, error) {
 	if s.err != nil {
-		return instances.Instance{}, s.err
+		return instances.IdempotentCreateResult{}, s.err
 	}
 	instance := instances.Instance{
 		ID:       "inst_1",
@@ -42,7 +42,7 @@ func (s *fakeInstanceStore) Create(_ context.Context, input instances.CreateInpu
 		Image:    input.Image,
 	}
 	s.items = append(s.items, instance)
-	return instance, nil
+	return instances.IdempotentCreateResult{Instance: instance, Status: http.StatusCreated}, nil
 }
 
 // List returns the fake store contents.
@@ -51,7 +51,7 @@ func (s *fakeInstanceStore) List(context.Context) ([]instances.Instance, error) 
 }
 
 // Delete returns a terminating instance unless an error is configured.
-func (s *fakeInstanceStore) Delete(context.Context, string) (instances.Instance, error) {
+func (s *fakeInstanceStore) Delete(context.Context, string, *int) (instances.Instance, error) {
 	if s.err != nil {
 		return instances.Instance{}, s.err
 	}
@@ -59,7 +59,7 @@ func (s *fakeInstanceStore) Delete(context.Context, string) (instances.Instance,
 }
 
 // Resize returns a resizing instance unless an error is configured.
-func (s *fakeInstanceStore) Resize(context.Context, string, instances.ResizeInput) (instances.Instance, error) {
+func (s *fakeInstanceStore) Resize(context.Context, string, instances.ResizeInput, *int) (instances.Instance, error) {
 	if s.err != nil {
 		return instances.Instance{}, s.err
 	}
@@ -98,6 +98,7 @@ func TestCreateInstanceReturnsPending(t *testing.T) {
 	body := bytes.NewBufferString(`{"name":"test","cpu":2,"memory_mb":1024,"image":"ubuntu"}`)
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodPost, "/instances", body)
+	request.Header.Set("Idempotency-Key", "test-key")
 
 	server.Handler().ServeHTTP(recorder, request)
 
@@ -114,6 +115,20 @@ func TestCreateInstanceReturnsPending(t *testing.T) {
 	}
 }
 
+// TestCreateInstanceRequiresIdempotencyKey covers safe retry requirements.
+func TestCreateInstanceRequiresIdempotencyKey(t *testing.T) {
+	server := NewServer(fakePinger{}, &fakeInstanceStore{})
+	body := bytes.NewBufferString(`{"name":"test","cpu":2,"memory_mb":1024,"image":"ubuntu"}`)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/instances", body)
+
+	server.Handler().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected status %d, got %d", http.StatusBadRequest, recorder.Code)
+	}
+}
+
 // TestResizeInstanceMapsInvalidStateToConflict covers lifecycle rejection at the API boundary.
 func TestResizeInstanceMapsInvalidStateToConflict(t *testing.T) {
 	store := &fakeInstanceStore{err: instances.ErrInvalidState}
@@ -126,5 +141,21 @@ func TestResizeInstanceMapsInvalidStateToConflict(t *testing.T) {
 
 	if recorder.Code != http.StatusConflict {
 		t.Fatalf("expected status %d, got %d", http.StatusConflict, recorder.Code)
+	}
+}
+
+// TestResizeInstanceMapsVersionConflict covers stale clients.
+func TestResizeInstanceMapsVersionConflict(t *testing.T) {
+	store := &fakeInstanceStore{err: instances.ErrVersionConflict}
+	server := NewServer(fakePinger{}, store)
+	body := bytes.NewBufferString(`{"cpu":4,"memory_mb":2048}`)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPatch, "/instances/inst_1/resize", body)
+	request.Header.Set("If-Match", `"1"`)
+
+	server.Handler().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusPreconditionFailed {
+		t.Fatalf("expected status %d, got %d", http.StatusPreconditionFailed, recorder.Code)
 	}
 }

@@ -42,3 +42,10 @@ type ResizeInput struct {
 	CPU      int `json:"cpu"`
 	MemoryMB int `json:"memory_mb"`
 }
+
+// IdempotentCreateResult includes replay details for a create request.
+type IdempotentCreateResult struct {
+	Instance Instance
+	Status   int
+	Replayed bool
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -14,6 +15,8 @@ import (
 
 var ErrNotFound = errors.New("instance not found")
 var ErrInvalidState = errors.New("instance state does not allow this operation")
+var ErrIdempotencyConflict = errors.New("idempotency key reused with different payload")
+var ErrVersionConflict = errors.New("instance version conflict")
 
 // Repository stores and updates instances in Postgres.
 type Repository struct {
@@ -37,6 +40,62 @@ func (r *Repository) Create(ctx context.Context, input CreateInput) (Instance, e
 	}
 	defer tx.Rollback(ctx)
 
+	instance, err := r.createTx(ctx, tx, input)
+	if err != nil {
+		return Instance{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Instance{}, err
+	}
+	return instance, nil
+}
+
+// CreateIdempotent returns the saved create response for repeated requests.
+func (r *Repository) CreateIdempotent(ctx context.Context, key string, fingerprint string, input CreateInput) (IdempotentCreateResult, error) {
+	if err := ValidateCreateInput(input); err != nil {
+		return IdempotentCreateResult{}, err
+	}
+
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return IdempotentCreateResult{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	inserted, err := reserveIdempotencyKey(ctx, tx, key, fingerprint)
+	if err != nil {
+		return IdempotentCreateResult{}, err
+	}
+	if !inserted {
+		result, err := readIdempotencyResult(ctx, tx, key, fingerprint)
+		if err != nil {
+			return IdempotentCreateResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return IdempotentCreateResult{}, err
+		}
+		return result, nil
+	}
+
+	instance, err := r.createTx(ctx, tx, input)
+	if err != nil {
+		return IdempotentCreateResult{}, err
+	}
+	responseBody, err := json.Marshal(instance)
+	if err != nil {
+		return IdempotentCreateResult{}, err
+	}
+	if err := saveIdempotencyResult(ctx, tx, key, 201, responseBody); err != nil {
+		return IdempotentCreateResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return IdempotentCreateResult{}, err
+	}
+	return IdempotentCreateResult{Instance: instance, Status: 201}, nil
+}
+
+// createTx stores an instance and its first worker job together.
+func (r *Repository) createTx(ctx context.Context, tx pgx.Tx, input CreateInput) (Instance, error) {
 	instance := Instance{
 		ID:       newID(),
 		Name:     input.Name,
@@ -58,7 +117,7 @@ func (r *Repository) Create(ctx context.Context, input CreateInput) (Instance, e
 	if err := jobs.EnqueueTx(ctx, tx, jobs.TypeProvisionInstance, instance.ID); err != nil {
 		return Instance{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := auditTx(ctx, tx, instance.ID, "instance.create_requested", "", instance.Status); err != nil {
 		return Instance{}, err
 	}
 	return instance, nil
@@ -106,31 +165,34 @@ func (r *Repository) Get(ctx context.Context, id string) (Instance, error) {
 }
 
 // Delete moves an instance into TERMINATING so a later worker can finish cleanup.
-func (r *Repository) Delete(ctx context.Context, id string) (Instance, error) {
-	return r.transition(ctx, id, StatusTerminating, nil, jobs.TypeTerminateInstance)
+func (r *Repository) Delete(ctx context.Context, id string, expectedVersion *int) (Instance, error) {
+	return r.transition(ctx, id, StatusTerminating, nil, jobs.TypeTerminateInstance, expectedVersion)
 }
 
 // Resize records the new shape and moves a RUNNING instance into RESIZING.
-func (r *Repository) Resize(ctx context.Context, id string, input ResizeInput) (Instance, error) {
+func (r *Repository) Resize(ctx context.Context, id string, input ResizeInput, expectedVersion *int) (Instance, error) {
 	if err := ValidateResizeInput(input); err != nil {
 		return Instance{}, err
 	}
-	return r.transition(ctx, id, StatusResizing, &input, jobs.TypeResizeInstance)
+	return r.transition(ctx, id, StatusResizing, &input, jobs.TypeResizeInstance, expectedVersion)
 }
 
 // transition validates and writes one lifecycle change under a row lock.
-func (r *Repository) transition(ctx context.Context, id string, next Status, resize *ResizeInput, jobType jobs.Type) (Instance, error) {
+func (r *Repository) transition(ctx context.Context, id string, next Status, resize *ResizeInput, jobType jobs.Type, expectedVersion *int) (Instance, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return Instance{}, err
 	}
 	defer tx.Rollback(ctx)
 
-	updated, err := r.transitionTx(ctx, tx, id, next, resize)
+	previous, updated, err := r.transitionTx(ctx, tx, id, next, resize, expectedVersion)
 	if err != nil {
 		return Instance{}, err
 	}
 	if err := jobs.EnqueueTx(ctx, tx, jobType, id); err != nil {
+		return Instance{}, err
+	}
+	if err := auditTx(ctx, tx, id, eventForJob(jobType), previous.Status, updated.Status); err != nil {
 		return Instance{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -147,8 +209,11 @@ func (r *Repository) Advance(ctx context.Context, id string, next Status) (Insta
 	}
 	defer tx.Rollback(ctx)
 
-	updated, err := r.transitionTx(ctx, tx, id, next, nil)
+	previous, updated, err := r.transitionTx(ctx, tx, id, next, nil, nil)
 	if err != nil {
+		return Instance{}, err
+	}
+	if err := auditTx(ctx, tx, id, "instance.status_changed", previous.Status, updated.Status); err != nil {
 		return Instance{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -158,7 +223,7 @@ func (r *Repository) Advance(ctx context.Context, id string, next Status) (Insta
 }
 
 // transitionTx validates and writes one lifecycle change under a row lock.
-func (r *Repository) transitionTx(ctx context.Context, tx pgx.Tx, id string, next Status, resize *ResizeInput) (Instance, error) {
+func (r *Repository) transitionTx(ctx context.Context, tx pgx.Tx, id string, next Status, resize *ResizeInput, expectedVersion *int) (Instance, Instance, error) {
 	var current Instance
 	row := tx.QueryRow(ctx, `
 		SELECT id, name, status, cpu, memory_mb, image, version, created_at, updated_at, deleted_at
@@ -168,13 +233,17 @@ func (r *Repository) transitionTx(ctx context.Context, tx pgx.Tx, id string, nex
 	`, id)
 	if err := scanInstance(row, &current); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return Instance{}, ErrNotFound
+			return Instance{}, Instance{}, ErrNotFound
 		}
-		return Instance{}, err
+		return Instance{}, Instance{}, err
+	}
+
+	if expectedVersion != nil && current.Version != *expectedVersion {
+		return Instance{}, Instance{}, ErrVersionConflict
 	}
 
 	if err := ValidateTransition(current.Status, next); err != nil {
-		return Instance{}, fmt.Errorf("%w: %v", ErrInvalidState, err)
+		return Instance{}, Instance{}, fmt.Errorf("%w: %v", ErrInvalidState, err)
 	}
 
 	cpu := current.CPU
@@ -197,9 +266,88 @@ func (r *Repository) transitionTx(ctx context.Context, tx pgx.Tx, id string, nex
 		RETURNING id, name, status, cpu, memory_mb, image, version, created_at, updated_at, deleted_at
 	`, id, next, cpu, memoryMB, StatusDeleted)
 	if err := scanInstance(row, &updated); err != nil {
-		return Instance{}, err
+		return Instance{}, Instance{}, err
 	}
-	return updated, nil
+	return current, updated, nil
+}
+
+// reserveIdempotencyKey claims a key for the request that will create the response.
+func reserveIdempotencyKey(ctx context.Context, tx pgx.Tx, key string, fingerprint string) (bool, error) {
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO idempotency_keys (key, request_fingerprint, response_status, response_body)
+		VALUES ($1, $2, 0, '{}'::jsonb)
+		ON CONFLICT DO NOTHING
+	`, key, fingerprint)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// readIdempotencyResult returns the saved response or a payload conflict.
+func readIdempotencyResult(ctx context.Context, tx pgx.Tx, key string, fingerprint string) (IdempotentCreateResult, error) {
+	var storedFingerprint string
+	var status int
+	var responseBody []byte
+	row := tx.QueryRow(ctx, `
+		SELECT request_fingerprint, response_status, response_body
+		FROM idempotency_keys
+		WHERE key = $1
+		FOR UPDATE
+	`, key)
+	if err := row.Scan(&storedFingerprint, &status, &responseBody); err != nil {
+		return IdempotentCreateResult{}, err
+	}
+	if storedFingerprint != fingerprint {
+		return IdempotentCreateResult{}, ErrIdempotencyConflict
+	}
+
+	var instance Instance
+	if err := json.Unmarshal(responseBody, &instance); err != nil {
+		return IdempotentCreateResult{}, err
+	}
+	return IdempotentCreateResult{Instance: instance, Status: status, Replayed: true}, nil
+}
+
+// saveIdempotencyResult stores the response that future retries should replay.
+func saveIdempotencyResult(ctx context.Context, tx pgx.Tx, key string, status int, responseBody []byte) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE idempotency_keys
+		SET response_status = $2,
+		    response_body = $3,
+		    updated_at = now()
+		WHERE key = $1
+	`, key, status, responseBody)
+	return err
+}
+
+// auditTx writes one lifecycle event inside the current transaction.
+func auditTx(ctx context.Context, tx pgx.Tx, instanceID string, eventType string, from Status, to Status) error {
+	if from == "" {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO audit_logs (instance_id, event_type, metadata)
+			VALUES ($1, $2, jsonb_build_object('to', $3::text))
+		`, instanceID, eventType, to)
+		return err
+	}
+
+	_, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (instance_id, event_type, metadata)
+		VALUES ($1, $2, jsonb_build_object('from', $3::text, 'to', $4::text))
+	`, instanceID, eventType, from, to)
+	return err
+}
+
+// eventForJob names the audit event for a user-requested lifecycle change.
+func eventForJob(jobType jobs.Type) string {
+	switch jobType {
+	case jobs.TypeTerminateInstance:
+		return "instance.delete_requested"
+	case jobs.TypeResizeInstance:
+		return "instance.resize_requested"
+	default:
+		return "instance.status_change_requested"
+	}
 }
 
 // scanInstance keeps SELECT lists explicit while sharing the row mapping.
