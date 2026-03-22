@@ -9,6 +9,7 @@ import (
 
 	"github.com/shghadge/cloudlet/internal/instances"
 	"github.com/shghadge/cloudlet/internal/jobs"
+	"github.com/shghadge/cloudlet/internal/observability"
 )
 
 // jobQueue is the worker's view of queued jobs.
@@ -57,22 +58,39 @@ func (w *Worker) Run(ctx context.Context) {
 
 // ProcessOne claims and handles a single due job.
 func (w *Worker) ProcessOne(ctx context.Context) error {
+	start := time.Now()
 	job, err := w.jobs.Claim(ctx)
 	if err != nil {
 		return err
 	}
 
+	w.logger.Info("worker job claimed", "job_id", job.ID, "type", job.Type, "instance_id", job.InstanceID)
 	if err := w.process(ctx, job); err != nil {
 		if errors.Is(err, errUnknownJobType) {
-			return w.jobs.Fail(ctx, job.ID, err.Error())
+			if failErr := w.jobs.Fail(ctx, job.ID, err.Error()); failErr != nil {
+				observability.RecordWorkerJob(string(job.Type), "fail_error", time.Since(start))
+				return failErr
+			}
+			observability.RecordWorkerJob(string(job.Type), "failed", time.Since(start))
+			w.logger.Error("worker job failed", "job_id", job.ID, "type", job.Type, "error", err)
+			return nil
 		}
 		if retryErr := w.jobs.Retry(ctx, job.ID, err.Error(), time.Second); retryErr != nil {
+			observability.RecordWorkerJob(string(job.Type), "retry_error", time.Since(start))
 			return retryErr
 		}
+		observability.RecordWorkerJob(string(job.Type), "retried", time.Since(start))
+		w.logger.Error("worker job retrying", "job_id", job.ID, "type", job.Type, "error", err)
 		return err
 	}
 
-	return w.jobs.Succeed(ctx, job.ID)
+	if err := w.jobs.Succeed(ctx, job.ID); err != nil {
+		observability.RecordWorkerJob(string(job.Type), "succeed_error", time.Since(start))
+		return err
+	}
+	observability.RecordWorkerJob(string(job.Type), "succeeded", time.Since(start))
+	w.logger.Info("worker job succeeded", "job_id", job.ID, "type", job.Type, "instance_id", job.InstanceID)
+	return nil
 }
 
 var errUnknownJobType = errors.New("unknown job type")

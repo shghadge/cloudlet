@@ -42,7 +42,7 @@ func main() {
 	jobRepository := jobs.NewRepository(db)
 	lifecycleWorker := worker.New(jobRepository, instanceRepository, logger)
 	go lifecycleWorker.Run(ctx)
-	api := httpapi.NewServer(db, instanceRepository)
+	api := httpapi.NewServer(db, instanceRepository, logger)
 	server := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           api.Handler(),

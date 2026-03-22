@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/shghadge/cloudlet/internal/instances"
@@ -26,6 +29,11 @@ func (p fakePinger) Ping(context.Context) error {
 type fakeInstanceStore struct {
 	items []instances.Instance
 	err   error
+}
+
+// testLogger discards logs while keeping middleware active.
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
 // CreateIdempotent records the create input as a pending instance.
@@ -66,9 +74,24 @@ func (s *fakeInstanceStore) Resize(context.Context, string, instances.ResizeInpu
 	return instances.Instance{ID: "inst_1", Status: instances.StatusResizing}, nil
 }
 
+// TestRequestLoggingMiddlewareWritesOneLine covers structured request logs.
+func TestRequestLoggingMiddlewareWritesOneLine(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	server := NewServer(fakePinger{}, &fakeInstanceStore{}, logger)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+
+	server.Handler().ServeHTTP(recorder, request)
+
+	if !strings.Contains(logs.String(), "msg=\"http request\"") {
+		t.Fatal("expected request log line")
+	}
+}
+
 // TestHealthzReturnsOK covers the process-level health response.
 func TestHealthzReturnsOK(t *testing.T) {
-	server := NewServer(fakePinger{}, &fakeInstanceStore{})
+	server := NewServer(fakePinger{}, &fakeInstanceStore{}, testLogger())
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 
@@ -79,9 +102,27 @@ func TestHealthzReturnsOK(t *testing.T) {
 	}
 }
 
+// TestMetricsEndpointExposesRequestMetrics covers the Prometheus route.
+func TestMetricsEndpointExposesRequestMetrics(t *testing.T) {
+	server := NewServer(fakePinger{}, &fakeInstanceStore{}, testLogger())
+	server.Handler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+
+	server.Handler().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d", http.StatusOK, recorder.Code)
+	}
+	if !strings.Contains(recorder.Body.String(), "cloudlet_http_requests_total") {
+		t.Fatal("expected request metric to be exposed")
+	}
+}
+
 // TestReadyzReturnsUnavailableWhenDatabasePingFails covers dependency failure.
 func TestReadyzReturnsUnavailableWhenDatabasePingFails(t *testing.T) {
-	server := NewServer(fakePinger{err: errors.New("database down")}, &fakeInstanceStore{})
+	server := NewServer(fakePinger{err: errors.New("database down")}, &fakeInstanceStore{}, testLogger())
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/readyz", nil)
 
@@ -94,7 +135,7 @@ func TestReadyzReturnsUnavailableWhenDatabasePingFails(t *testing.T) {
 
 // TestCreateInstanceReturnsPending covers the first lifecycle API response.
 func TestCreateInstanceReturnsPending(t *testing.T) {
-	server := NewServer(fakePinger{}, &fakeInstanceStore{})
+	server := NewServer(fakePinger{}, &fakeInstanceStore{}, testLogger())
 	body := bytes.NewBufferString(`{"name":"test","cpu":2,"memory_mb":1024,"image":"ubuntu"}`)
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodPost, "/instances", body)
@@ -117,7 +158,7 @@ func TestCreateInstanceReturnsPending(t *testing.T) {
 
 // TestCreateInstanceRequiresIdempotencyKey covers safe retry requirements.
 func TestCreateInstanceRequiresIdempotencyKey(t *testing.T) {
-	server := NewServer(fakePinger{}, &fakeInstanceStore{})
+	server := NewServer(fakePinger{}, &fakeInstanceStore{}, testLogger())
 	body := bytes.NewBufferString(`{"name":"test","cpu":2,"memory_mb":1024,"image":"ubuntu"}`)
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodPost, "/instances", body)
@@ -132,7 +173,7 @@ func TestCreateInstanceRequiresIdempotencyKey(t *testing.T) {
 // TestResizeInstanceMapsInvalidStateToConflict covers lifecycle rejection at the API boundary.
 func TestResizeInstanceMapsInvalidStateToConflict(t *testing.T) {
 	store := &fakeInstanceStore{err: instances.ErrInvalidState}
-	server := NewServer(fakePinger{}, store)
+	server := NewServer(fakePinger{}, store, testLogger())
 	body := bytes.NewBufferString(`{"cpu":4,"memory_mb":2048}`)
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodPatch, "/instances/inst_1/resize", body)
@@ -147,7 +188,7 @@ func TestResizeInstanceMapsInvalidStateToConflict(t *testing.T) {
 // TestResizeInstanceMapsVersionConflict covers stale clients.
 func TestResizeInstanceMapsVersionConflict(t *testing.T) {
 	store := &fakeInstanceStore{err: instances.ErrVersionConflict}
-	server := NewServer(fakePinger{}, store)
+	server := NewServer(fakePinger{}, store, testLogger())
 	body := bytes.NewBufferString(`{"cpu":4,"memory_mb":2048}`)
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodPatch, "/instances/inst_1/resize", body)
