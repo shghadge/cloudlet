@@ -46,8 +46,9 @@ func (q *fakeQueue) Fail(context.Context, string, string) error {
 
 // fakeLifecycle records instance state changes for worker tests.
 type fakeLifecycle struct {
-	status   instances.Status
-	advanced []instances.Status
+	status     instances.Status
+	advanced   []instances.Status
+	advanceErr error
 }
 
 // Get returns the current fake instance state.
@@ -57,6 +58,9 @@ func (l *fakeLifecycle) Get(context.Context, string) (instances.Instance, error)
 
 // Advance records each state change and updates the fake state.
 func (l *fakeLifecycle) Advance(_ context.Context, _ string, status instances.Status) (instances.Instance, error) {
+	if l.advanceErr != nil {
+		return instances.Instance{}, l.advanceErr
+	}
 	l.status = status
 	l.advanced = append(l.advanced, status)
 	return instances.Instance{ID: "inst_1", Status: status}, nil
@@ -77,6 +81,27 @@ func TestProcessOneProvisionJobMovesPendingInstanceToRunning(t *testing.T) {
 	}
 	if lifecycle.status != instances.StatusRunning {
 		t.Fatalf("expected status %s, got %s", instances.StatusRunning, lifecycle.status)
+	}
+}
+
+// TestProcessOneRetriesWhenLifecycleAdvanceFails covers worker retry behavior.
+func TestProcessOneRetriesWhenLifecycleAdvanceFails(t *testing.T) {
+	queue := &fakeQueue{job: jobs.Job{ID: "job_1", Type: jobs.TypeProvisionInstance, InstanceID: "inst_1"}}
+	lifecycle := &fakeLifecycle{status: instances.StatusPending, advanceErr: instances.ErrInvalidState}
+	worker := New(queue, lifecycle, slog.Default())
+
+	if err := worker.ProcessOne(context.Background()); err == nil {
+		t.Fatal("expected worker to return the retryable error")
+	}
+
+	if !queue.retried {
+		t.Fatal("expected job to be retried")
+	}
+	if queue.succeeded {
+		t.Fatal("retryable job should not succeed")
+	}
+	if queue.failed {
+		t.Fatal("retryable job should not fail terminally")
 	}
 }
 

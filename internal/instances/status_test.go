@@ -2,10 +2,24 @@ package instances
 
 import "testing"
 
-// TestValidateTransitionAllowsExpectedLifecycleStep covers the core happy path.
-func TestValidateTransitionAllowsExpectedLifecycleStep(t *testing.T) {
-	if err := ValidateTransition(StatusPending, StatusProvisioning); err != nil {
-		t.Fatalf("expected transition to be allowed: %v", err)
+// TestValidateTransitionAllowsExpectedLifecycleSteps covers the core happy paths.
+func TestValidateTransitionAllowsExpectedLifecycleSteps(t *testing.T) {
+	tests := []struct {
+		from Status
+		to   Status
+	}{
+		{StatusPending, StatusProvisioning},
+		{StatusProvisioning, StatusRunning},
+		{StatusRunning, StatusResizing},
+		{StatusRunning, StatusTerminating},
+		{StatusResizing, StatusRunning},
+		{StatusTerminating, StatusDeleted},
+	}
+
+	for _, test := range tests {
+		if err := ValidateTransition(test.from, test.to); err != nil {
+			t.Fatalf("expected transition %s to %s to be allowed: %v", test.from, test.to, err)
+		}
 	}
 }
 

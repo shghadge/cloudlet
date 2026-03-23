@@ -27,8 +27,10 @@ func (p fakePinger) Ping(context.Context) error {
 
 // fakeInstanceStore gives tests a small in-memory instance dependency.
 type fakeInstanceStore struct {
-	items []instances.Instance
-	err   error
+	items        []instances.Instance
+	err          error
+	fingerprints map[string]string
+	created      map[string]instances.Instance
 }
 
 // testLogger discards logs while keeping middleware active.
@@ -36,11 +38,22 @@ func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// CreateIdempotent records the create input as a pending instance.
-func (s *fakeInstanceStore) CreateIdempotent(_ context.Context, _ string, _ string, input instances.CreateInput) (instances.IdempotentCreateResult, error) {
+// CreateIdempotent records one response per key so retry tests stay local.
+func (s *fakeInstanceStore) CreateIdempotent(_ context.Context, key string, fingerprint string, input instances.CreateInput) (instances.IdempotentCreateResult, error) {
 	if s.err != nil {
 		return instances.IdempotentCreateResult{}, s.err
 	}
+	if s.fingerprints == nil {
+		s.fingerprints = make(map[string]string)
+		s.created = make(map[string]instances.Instance)
+	}
+	if existing, ok := s.fingerprints[key]; ok {
+		if existing != fingerprint {
+			return instances.IdempotentCreateResult{}, instances.ErrIdempotencyConflict
+		}
+		return instances.IdempotentCreateResult{Instance: s.created[key], Status: http.StatusOK}, nil
+	}
+
 	instance := instances.Instance{
 		ID:       "inst_1",
 		Name:     input.Name,
@@ -50,6 +63,8 @@ func (s *fakeInstanceStore) CreateIdempotent(_ context.Context, _ string, _ stri
 		Image:    input.Image,
 	}
 	s.items = append(s.items, instance)
+	s.fingerprints[key] = fingerprint
+	s.created[key] = instance
 	return instances.IdempotentCreateResult{Instance: instance, Status: http.StatusCreated}, nil
 }
 
@@ -153,6 +168,56 @@ func TestCreateInstanceReturnsPending(t *testing.T) {
 	}
 	if response.Status != instances.StatusPending {
 		t.Fatalf("expected status %s, got %s", instances.StatusPending, response.Status)
+	}
+}
+
+// TestCreateInstanceReplaysIdempotencyKey covers safe client retries.
+func TestCreateInstanceReplaysIdempotencyKey(t *testing.T) {
+	store := &fakeInstanceStore{}
+	server := NewServer(fakePinger{}, store, testLogger())
+	body := `{"name":"test","cpu":2,"memory_mb":1024,"image":"ubuntu"}`
+
+	first := httptest.NewRecorder()
+	firstRequest := httptest.NewRequest(http.MethodPost, "/instances", bytes.NewBufferString(body))
+	firstRequest.Header.Set("Idempotency-Key", "test-key")
+	server.Handler().ServeHTTP(first, firstRequest)
+
+	second := httptest.NewRecorder()
+	secondRequest := httptest.NewRequest(http.MethodPost, "/instances", bytes.NewBufferString(body))
+	secondRequest.Header.Set("Idempotency-Key", "test-key")
+	server.Handler().ServeHTTP(second, secondRequest)
+
+	if first.Code != http.StatusCreated {
+		t.Fatalf("expected first status %d, got %d", http.StatusCreated, first.Code)
+	}
+	if second.Code != http.StatusOK {
+		t.Fatalf("expected replay status %d, got %d", http.StatusOK, second.Code)
+	}
+	if len(store.items) != 1 {
+		t.Fatalf("expected one stored instance, got %d", len(store.items))
+	}
+}
+
+// TestCreateInstanceRejectsIdempotencyPayloadChange covers key reuse mistakes.
+func TestCreateInstanceRejectsIdempotencyPayloadChange(t *testing.T) {
+	store := &fakeInstanceStore{}
+	server := NewServer(fakePinger{}, store, testLogger())
+
+	first := httptest.NewRecorder()
+	firstRequest := httptest.NewRequest(http.MethodPost, "/instances", bytes.NewBufferString(`{"name":"test","cpu":2,"memory_mb":1024,"image":"ubuntu"}`))
+	firstRequest.Header.Set("Idempotency-Key", "test-key")
+	server.Handler().ServeHTTP(first, firstRequest)
+
+	second := httptest.NewRecorder()
+	secondRequest := httptest.NewRequest(http.MethodPost, "/instances", bytes.NewBufferString(`{"name":"test","cpu":4,"memory_mb":1024,"image":"ubuntu"}`))
+	secondRequest.Header.Set("Idempotency-Key", "test-key")
+	server.Handler().ServeHTTP(second, secondRequest)
+
+	if first.Code != http.StatusCreated {
+		t.Fatalf("expected first status %d, got %d", http.StatusCreated, first.Code)
+	}
+	if second.Code != http.StatusConflict {
+		t.Fatalf("expected conflict status %d, got %d", http.StatusConflict, second.Code)
 	}
 }
 
