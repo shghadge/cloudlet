@@ -11,12 +11,24 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shghadge/cloudlet/internal/jobs"
+	"github.com/shghadge/cloudlet/internal/outbox"
 )
 
 var ErrNotFound = errors.New("instance not found")
 var ErrInvalidState = errors.New("instance state does not allow this operation")
 var ErrIdempotencyConflict = errors.New("idempotency key reused with different payload")
 var ErrVersionConflict = errors.New("instance version conflict")
+
+// lifecycleEventPayload is the outbox shape for instance lifecycle events.
+type lifecycleEventPayload struct {
+	InstanceID string `json:"instance_id"`
+	From       Status `json:"from,omitempty"`
+	To         Status `json:"to"`
+	CPU        int    `json:"cpu"`
+	MemoryMB   int    `json:"memory_mb"`
+	Image      string `json:"image"`
+	Version    int    `json:"version"`
+}
 
 // Repository stores and updates instances in Postgres.
 type Repository struct {
@@ -120,6 +132,9 @@ func (r *Repository) createTx(ctx context.Context, tx pgx.Tx, input CreateInput)
 	if err := auditTx(ctx, tx, instance.ID, "instance.create_requested", "", instance.Status); err != nil {
 		return Instance{}, err
 	}
+	if err := outboxTx(ctx, tx, "instance.create_requested", nil, instance); err != nil {
+		return Instance{}, err
+	}
 	return instance, nil
 }
 
@@ -195,6 +210,9 @@ func (r *Repository) transition(ctx context.Context, id string, next Status, res
 	if err := auditTx(ctx, tx, id, eventForJob(jobType), previous.Status, updated.Status); err != nil {
 		return Instance{}, err
 	}
+	if err := outboxTx(ctx, tx, eventForJob(jobType), &previous, updated); err != nil {
+		return Instance{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return Instance{}, err
 	}
@@ -214,6 +232,9 @@ func (r *Repository) Advance(ctx context.Context, id string, next Status) (Insta
 		return Instance{}, err
 	}
 	if err := auditTx(ctx, tx, id, "instance.status_changed", previous.Status, updated.Status); err != nil {
+		return Instance{}, err
+	}
+	if err := outboxTx(ctx, tx, "instance.status_changed", &previous, updated); err != nil {
 		return Instance{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -322,6 +343,23 @@ func saveIdempotencyResult(ctx context.Context, tx pgx.Tx, key string, status in
 }
 
 // auditTx writes one lifecycle event inside the current transaction.
+
+// outboxTx writes one lifecycle event for later internal processing.
+func outboxTx(ctx context.Context, tx pgx.Tx, eventType string, previous *Instance, current Instance) error {
+	payload := lifecycleEventPayload{
+		InstanceID: current.ID,
+		To:         current.Status,
+		CPU:        current.CPU,
+		MemoryMB:   current.MemoryMB,
+		Image:      current.Image,
+		Version:    current.Version,
+	}
+	if previous != nil {
+		payload.From = previous.Status
+	}
+	return outbox.EnqueueTx(ctx, tx, "instance", current.ID, outbox.Type(eventType), payload)
+}
+
 func auditTx(ctx context.Context, tx pgx.Tx, instanceID string, eventType string, from Status, to Status) error {
 	if from == "" {
 		_, err := tx.Exec(ctx, `

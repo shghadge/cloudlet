@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/shghadge/cloudlet/internal/config"
+
 	"github.com/shghadge/cloudlet/internal/database"
 	"github.com/shghadge/cloudlet/internal/httpapi"
 	"github.com/shghadge/cloudlet/internal/instances"
 	"github.com/shghadge/cloudlet/internal/jobs"
+	"github.com/shghadge/cloudlet/internal/outbox"
 	"github.com/shghadge/cloudlet/internal/worker"
 )
 
@@ -40,6 +42,9 @@ func main() {
 
 	instanceRepository := instances.NewRepository(db)
 	jobRepository := jobs.NewRepository(db)
+	outboxRepository := outbox.NewRepository(db)
+	outboxWorker := outbox.NewWorker(outboxRepository, outbox.LogHandler(logger), logger)
+	go outboxWorker.Run(ctx)
 	lifecycleWorker := worker.New(jobRepository, instanceRepository, logger)
 	go lifecycleWorker.Run(ctx)
 	api := httpapi.NewServer(db, instanceRepository, logger)
